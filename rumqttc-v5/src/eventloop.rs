@@ -403,8 +403,11 @@ impl EventLoop {
         let clean_start = self.options.clean_start();
         let has_local_state = self.has_local_session_state();
         let missing_local_state = !has_local_state;
-        let allow_broker_only_resume = self.options.broker_session_resume_policy()
-            == crate::BrokerSessionResumePolicy::AllowBrokerOnly;
+        let allow_broker_only_resume = match self.options.broker_session_resume_policy() {
+            crate::BrokerSessionResumePolicy::Strict => false,
+            crate::BrokerSessionResumePolicy::AllowBrokerOnly
+            | crate::BrokerSessionResumePolicy::AllowBrokerOnlySubscriber => true,
+        };
         if session_present && (clean_start || (missing_local_state && !allow_broker_only_resume)) {
             return Err(ConnectionError::SessionStateMismatch {
                 clean_start,
@@ -1418,6 +1421,15 @@ impl EventLoop {
         }
     }
 
+    /// Whether `request`, which allocates a client packet identifier, may still be sent on a
+    /// connection that resumed broker-only session state: only a subscription request, and only
+    /// under [`crate::BrokerSessionResumePolicy::AllowBrokerOnlySubscriber`].
+    fn broker_only_session_admits(&self, request: &Request) -> bool {
+        self.options.broker_session_resume_policy()
+            == crate::BrokerSessionResumePolicy::AllowBrokerOnlySubscriber
+            && request_needs_fresh_client_packet_id(request)
+    }
+
     async fn handle_request_internal(
         &mut self,
         envelope: RequestEnvelope,
@@ -1430,7 +1442,10 @@ impl EventLoop {
             notice,
             replay,
         } = envelope;
-        if self.broker_only_session_resume && request_allocates_client_packet_id(&request) {
+        if self.broker_only_session_resume
+            && request_allocates_client_packet_id(&request)
+            && !self.broker_only_session_admits(&request)
+        {
             if replay {
                 self.state.discard_replayed_request(&request);
             }
@@ -5307,6 +5322,73 @@ mod tests {
         assert_eq!(
             unsubscribe_notice.wait_async().await.unwrap_err(),
             UnsubscribeNoticeError::BrokerOnlySessionResume
+        );
+        assert!(eventloop.broker_only_session_resume);
+    }
+
+    #[tokio::test]
+    async fn broker_only_subscriber_resume_sends_subscriptions_and_rejects_acknowledged_publishes()
+    {
+        let mut options = MqttOptions::new("test-client", "localhost");
+        options
+            .set_clean_start(false)
+            .set_broker_session_resume_policy(BrokerSessionResumePolicy::AllowBrokerOnlySubscriber);
+        let (mut eventloop, _request_tx) = EventLoop::new_for_async_client(options, 1);
+        let (client, _peer) = tokio::io::duplex(1024);
+        eventloop.network = Some(Network::new(client, Some(1024)));
+        eventloop.reconcile_connack_session(true).unwrap();
+        assert!(eventloop.broker_only_session_resume);
+
+        let (publish_tx, publish_notice) = PublishNoticeTx::new();
+        let (subscribe_tx, _subscribe_notice) = SubscribeNoticeTx::new();
+        let (unsubscribe_tx, _unsubscribe_notice) = UnsubscribeNoticeTx::new();
+        let requests = [
+            (
+                Request::Subscribe(subscribe()),
+                Some(TrackedNoticeTx::Subscribe(subscribe_tx)),
+                true,
+            ),
+            (
+                Request::Unsubscribe(Unsubscribe::new("hello/world", None)),
+                Some(TrackedNoticeTx::Unsubscribe(unsubscribe_tx)),
+                true,
+            ),
+            (
+                Request::Publish(publish(QoS::AtLeastOnce)),
+                Some(TrackedNoticeTx::Publish(publish_tx)),
+                false,
+            ),
+            (Request::Publish(publish(QoS::ExactlyOnce)), None, false),
+        ];
+
+        for (request, notice, sent) in requests {
+            let in_use = eventloop.state.outbound_pkid_count;
+            let mut should_flush = false;
+            let mut qos0_notices = Vec::new();
+            let mut checkpoint_action = SessionCheckpointAction::Save;
+            let keep_batching = eventloop
+                .handle_request_internal(
+                    RequestEnvelope {
+                        request,
+                        notice,
+                        replay: false,
+                    },
+                    &mut should_flush,
+                    &mut qos0_notices,
+                    &mut checkpoint_action,
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(keep_batching, BatchControl::Continue);
+            assert_eq!(should_flush, sent);
+            let allocated = eventloop.state.outbound_pkid_count > in_use;
+            assert_eq!(allocated, sent);
+        }
+
+        assert_eq!(
+            publish_notice.wait_async().await.unwrap_err(),
+            PublishNoticeError::BrokerOnlySessionResume
         );
         assert!(eventloop.broker_only_session_resume);
     }

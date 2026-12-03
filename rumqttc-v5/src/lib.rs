@@ -113,7 +113,27 @@ pub enum BrokerSessionResumePolicy {
     /// This is a non-strict compatibility mode for applications that prefer
     /// receiving broker-queued messages for a stable `ClientID` over strict
     /// local session reconciliation.
+    ///
+    /// A connection that resumed broker-only state rejects every request that
+    /// allocates a client packet identifier, because the broker may still hold
+    /// identifiers this client cannot know about.
     AllowBrokerOnly,
+    /// Accept broker-only session resume as [`Self::AllowBrokerOnly`] does,
+    /// and still send `SUBSCRIBE` and `UNSUBSCRIBE` on such a connection.
+    ///
+    /// The only client packet identifiers a server keeps in session state are
+    /// those of `QoS` 2 messages received from the client but not completely
+    /// acknowledged (MQTT 5 section 4.1). Choose this policy only for a
+    /// `ClientID` whose sessions never hold such a message: a client that
+    /// publishes nothing at `QoS` 2 under it. Then no identifier is in use when
+    /// the connection resumes, and a subscription request cannot collide with
+    /// one, as MQTT-2.2.1-3 requires. Publishes at `QoS` 1 and 2 are still
+    /// rejected on such a connection.
+    ///
+    /// It serves a subscriber that must make sure a resumed session holds its
+    /// subscription, for example one whose earlier connection ended before its
+    /// `SUBACK` arrived (MQTT 5 section 4.8.2 permits subscribing again).
+    AllowBrokerOnlySubscriber,
 }
 
 /// Session lifetime mode for MQTT client state.
