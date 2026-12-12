@@ -1,4 +1,4 @@
-use super::framed::{Network, ReadBatch, ReadBatchError, ReadBatchOutcome};
+use super::framed::{Network, NetworkRead, ReadBatch, ReadBatchError, ReadBatchOutcome};
 use super::mqttbytes::v5::{
     ConnAck, Connect, ConnectProperties, Disconnect, DisconnectReasonCode, Packet, Publish,
     Subscribe, Unsubscribe,
@@ -18,8 +18,9 @@ use tokio::select;
 use tokio::time::{self, Instant, Sleep, error::Elapsed};
 
 use std::collections::VecDeque;
+use std::future::{Future, pending};
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -392,6 +393,31 @@ pub enum Event {
     Incoming(Incoming),
     Outgoing(Outgoing),
     Auth(AuthEvent),
+}
+
+/// The outcome of polling with explicit control over incoming publications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::large_enum_variant)]
+pub enum PublishPoll {
+    /// An ordinary connection event.
+    Event(Event),
+    /// The next incoming packet is a publish. Its bytes are left in the transport
+    /// until the caller permits it to be read.
+    PublishWaiting,
+    /// The caller's interest changed while waiting for work.
+    InterestChanged,
+}
+
+#[derive(Clone, Copy)]
+enum ReadMode {
+    Batch,
+    Single { allow_publish: bool },
+}
+
+#[expect(clippy::large_enum_variant)]
+enum IncomingRead {
+    Batch(Result<ReadBatch, ReadBatchError>),
+    Single(NetworkRead),
 }
 
 impl EventLoop {
@@ -1091,10 +1117,10 @@ impl EventLoop {
         Ok(())
     }
 
-    async fn handle_network_result(
+    async fn handle_network_result<T>(
         &mut self,
-        result: Result<Event, ConnectionError>,
-    ) -> Result<Event, ConnectionError> {
+        result: Result<T, ConnectionError>,
+    ) -> Result<T, ConnectionError> {
         match result {
             Ok(v) => Ok(v),
             Err(ConnectionError::DisconnectTimeout) => {
@@ -1152,6 +1178,46 @@ impl EventLoop {
     /// Returns a [`ConnectionError`] if connecting, reading, writing, or
     /// protocol handling fails.
     pub async fn poll(&mut self) -> Result<Event, ConnectionError> {
+        self.prepare_poll().await?;
+        let result = self.select().await;
+        self.handle_network_result(result).await
+    }
+
+    /// Drives the connection, processing at most one incoming packet per poll.
+    ///
+    /// A subscriber can pass `false` for `allow_publish` while it has no capacity.
+    /// The next publish stays unread, and the first such stall yields
+    /// [`PublishPoll::PublishWaiting`]. Keep calling this method during the stall
+    /// to drive outgoing requests and keep-alive. Acknowledgements, pings and
+    /// control packets ahead of that publish can progress. Control packets behind
+    /// it, including ping replies, remain ordered by the transport. When a publish
+    /// blocks reads, scheduled pings continue and a missing reply does not end the
+    /// connection until reads can progress again.
+    ///
+    /// Pass a future that completes when capacity changes, or
+    /// [`std::future::pending()`] for fixed interest. The method returns
+    /// [`PublishPoll::InterestChanged`] at a point where no new packet is being
+    /// applied. Keep the event loop running instead of cancelling this method while
+    /// it writes a response. Already decoded events, if any, are returned first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConnectionError`] if connecting, reading, writing, or
+    /// protocol handling fails.
+    pub async fn poll_with_publish_control(
+        &mut self,
+        allow_publish: bool,
+        interest_changed: impl Future<Output = ()>,
+    ) -> Result<PublishPoll, ConnectionError> {
+        self.prepare_poll().await?;
+        let mode = ReadMode::Single { allow_publish };
+        let result = self
+            .select_with_publish_control(mode, interest_changed)
+            .await;
+        self.handle_network_result(result).await
+    }
+
+    async fn prepare_poll(&mut self) -> Result<(), ConnectionError> {
         if self.disconnect_complete {
             return Err(ConnectionError::RequestsDone);
         }
@@ -1165,8 +1231,7 @@ impl EventLoop {
             self.establish_connection().await?;
         }
 
-        let result = self.select().await;
-        self.handle_network_result(result).await
+        Ok(())
     }
 
     /// Converts this event loop into an async [`Stream`](futures_core::Stream).
@@ -1194,13 +1259,33 @@ impl EventLoop {
 
     /// Select on network and requests and generate keepalive pings when necessary
     async fn select(&mut self) -> Result<Event, ConnectionError> {
+        match self
+            .select_with_publish_control(ReadMode::Batch, pending())
+            .await?
+        {
+            PublishPoll::Event(event) => Ok(event),
+            PublishPoll::PublishWaiting | PublishPoll::InterestChanged => {
+                unreachable!("batch polling has no publish restriction or interest signal")
+            }
+        }
+    }
+
+    async fn select_with_publish_control(
+        &mut self,
+        mode: ReadMode,
+        interest_changed: impl Future<Output = ()>,
+    ) -> Result<PublishPoll, ConnectionError> {
+        let mut interest_changed = pin!(interest_changed);
         loop {
             if let Some(event) = self.state.events.pop_front() {
-                return Ok(event);
+                return Ok(PublishPoll::Event(event));
             }
 
             if let Ok(envelope) = self.immediate_disconnect_rx.try_recv() {
-                return self.handle_immediate_disconnect(envelope).await;
+                return self
+                    .handle_immediate_disconnect(envelope)
+                    .await
+                    .map(PublishPoll::Event);
             }
 
             if self.all_request_sources_drained() {
@@ -1209,18 +1294,18 @@ impl EventLoop {
 
             if self.pending_disconnect.is_none() && self.handle_ready_requests().await? {
                 if let Some(event) = self.state.events.pop_front() {
-                    return Ok(event);
+                    return Ok(PublishPoll::Event(event));
                 }
                 continue;
             }
 
             if self.pending_disconnect.is_some() {
                 if self.state.outbound_requests_drained() {
-                    return self.send_pending_disconnect().await;
+                    return self.send_pending_disconnect().await.map(PublishPoll::Event);
                 }
 
                 if let Some(event) = self.poll_disconnect_drain().await? {
-                    return Ok(event);
+                    return Ok(PublishPoll::Event(event));
                 }
                 continue;
             }
@@ -1231,13 +1316,31 @@ impl EventLoop {
             let no_sleep = self
                 .no_sleep
                 .get_or_insert_with(|| Box::pin(time::sleep(Duration::MAX)));
+            let network = self.network.as_mut().unwrap();
+            let publish_blocks_read = matches!(
+                mode,
+                ReadMode::Single {
+                    allow_publish: false
+                }
+            ) && network.publish_waiting();
+            let read = async {
+                match mode {
+                    ReadMode::Batch => {
+                        IncomingRead::Batch(network.readb(&mut self.state, read_batch_size).await)
+                    }
+                    ReadMode::Single { allow_publish } => {
+                        IncomingRead::Single(network.read_frame(allow_publish).await)
+                    }
+                }
+            };
 
             return select! {
                 biased;
                 o = self.immediate_disconnect_rx.recv_async(), if !self.immediate_disconnect_rx.is_disconnected() => match o {
-                    Ok(envelope) => self.handle_immediate_disconnect(envelope).await,
+                    Ok(envelope) => self.handle_immediate_disconnect(envelope).await.map(PublishPoll::Event),
                     Err(_) => continue,
                 },
+                () = &mut interest_changed => Ok(PublishPoll::InterestChanged),
                 o = self.control_requests_rx.recv_async(),
                     if self.pending_disconnect.is_none()
                         && (!self.control_requests_rx.is_empty()
@@ -1264,33 +1367,60 @@ impl EventLoop {
                     }
                     Err(_) => continue,
                 },
-                o = self.network.as_mut().unwrap().readb(&mut self.state, read_batch_size) => {
-                    let batch = match o {
-                        Ok(batch) => batch,
-                        Err(err) => {
-                            return Err(self.complete_failed_read_batch(err).await);
-                        }
-                    };
-                    let outcome = self.complete_read_batch(batch).await?;
-                    if matches!(outcome, ReadBatchOutcome::ResponseWritten) {
-                        self.reset_keepalive_timeout();
+                o = read, if !publish_blocks_read => {
+                    if let Some(event) = self.handle_selected_read(o).await? {
+                        Ok(event)
+                    } else {
+                        continue;
                     }
-                    Ok(self.state.events.pop_front().unwrap())
                 },
                 () = self.keepalive_timeout.as_mut().unwrap_or(no_sleep),
                     if self.keepalive_timeout.is_some() && !self.options.keep_alive.is_zero() => {
-                    let (outgoing, _flush_notice) = self
-                        .state
-                        .handle_outgoing_packet_with_notice(Request::PingReq, None)?;
-                    if let Some(outgoing) = outgoing {
-                        self.network.as_mut().unwrap().write(outgoing).await?;
-                    }
-                    self.flush_network().await?;
-                    self.reset_keepalive_timeout();
-                    Ok(self.state.events.pop_front().unwrap())
+                    self.send_keepalive_ping(publish_blocks_read).await.map(PublishPoll::Event)
                 }
             };
         }
+    }
+
+    async fn send_keepalive_ping(
+        &mut self,
+        publish_blocks_read: bool,
+    ) -> Result<Event, ConnectionError> {
+        let outgoing = self.state.keepalive_ping(publish_blocks_read)?;
+        if let Some(outgoing) = outgoing {
+            self.network.as_mut().unwrap().write(outgoing).await?;
+        }
+        self.flush_network().await?;
+        self.reset_keepalive_timeout();
+        Ok(self.state.events.pop_front().unwrap())
+    }
+
+    async fn handle_selected_read(
+        &mut self,
+        read: IncomingRead,
+    ) -> Result<Option<PublishPoll>, ConnectionError> {
+        let received = match read {
+            IncomingRead::Batch(batch) => batch,
+            IncomingRead::Single(NetworkRead::Packet(packet)) => {
+                self.network
+                    .as_mut()
+                    .unwrap()
+                    .handle_read_batch(&mut self.state, packet, 1)
+                    .await
+            }
+            IncomingRead::Single(NetworkRead::PublishWaiting) => {
+                return Ok(Some(PublishPoll::PublishWaiting));
+            }
+        };
+        let batch = match received {
+            Ok(batch) => batch,
+            Err(error) => return Err(self.complete_failed_read_batch(error).await),
+        };
+        let outcome = self.complete_read_batch(batch).await?;
+        if matches!(outcome, ReadBatchOutcome::ResponseWritten) {
+            self.reset_keepalive_timeout();
+        }
+        Ok(self.state.events.pop_front().map(PublishPoll::Event))
     }
 
     async fn handle_immediate_disconnect(
@@ -2705,6 +2835,133 @@ mod tests {
         packet.extend(remaining_len_bytes);
         packet.extend(payload);
         packet
+    }
+
+    #[tokio::test]
+    async fn keepalive_polls_without_delivering_a_waiting_publish() {
+        let mut options = MqttOptions::new("subscriber", crate::Broker::tcp("unused", 1883));
+        options.set_keep_alive(10);
+        let mut eventloop = EventLoop::new(options, 1);
+        let (client, mut broker) = tokio::io::duplex(4096);
+        eventloop.network = Some(Network::new(client, Some(1024)));
+        eventloop.keepalive_timeout = Some(Box::pin(time::sleep(Duration::from_secs(10))));
+
+        let publish = Publish::new("input", QoS::AtMostOnce, vec![1, 2, 3], None);
+        let mut bytes = BytesMut::new();
+        Packet::Publish(publish.clone())
+            .write(&mut bytes, None)
+            .unwrap();
+        broker.write_all(&bytes).await.unwrap();
+
+        assert_eq!(
+            eventloop
+                .poll_with_publish_control(false, pending())
+                .await
+                .unwrap(),
+            PublishPoll::PublishWaiting
+        );
+
+        // The broker's first reply is behind that publish. Keep sending pings while it is
+        // paused, then read the publish and the replies in wire order.
+        for _ in 0..2 {
+            eventloop
+                .keepalive_timeout
+                .as_mut()
+                .unwrap()
+                .as_mut()
+                .reset(Instant::now());
+            assert_eq!(
+                eventloop
+                    .poll_with_publish_control(false, pending())
+                    .await
+                    .unwrap(),
+                PublishPoll::Event(Event::Outgoing(Outgoing::PingReq))
+            );
+            assert_eq!(read_packet_bytes(&mut broker).await, [0xc0, 0]);
+            broker.write_all(&[0xd0, 0]).await.unwrap();
+        }
+
+        assert_eq!(
+            eventloop
+                .poll_with_publish_control(false, std::future::ready(()))
+                .await
+                .unwrap(),
+            PublishPoll::InterestChanged
+        );
+        assert_eq!(
+            eventloop
+                .poll_with_publish_control(true, pending())
+                .await
+                .unwrap(),
+            PublishPoll::Event(Event::Incoming(Packet::Publish(publish)))
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                eventloop
+                    .poll_with_publish_control(false, pending())
+                    .await
+                    .unwrap(),
+                PublishPoll::Event(Event::Incoming(Packet::PingResp))
+            );
+        }
+        assert!(!eventloop.state.await_pingresp());
+    }
+
+    #[tokio::test]
+    async fn writes_manual_ack_while_a_later_publish_waits_for_capacity() {
+        let mut options = MqttOptions::new("subscriber", crate::Broker::tcp("unused", 1883));
+        options.set_ack_mode(crate::AckMode::Manual);
+        let (client, mut eventloop) = crate::AsyncClient::builder(options).capacity(1).build();
+        let (socket, mut broker) = tokio::io::duplex(4096);
+        eventloop.network = Some(Network::new(socket, Some(1024)));
+
+        let mut first = Publish::new("input", QoS::AtLeastOnce, vec![1], None);
+        first.pkid = 42;
+        let second = Publish::new("input", QoS::AtMostOnce, vec![2], None);
+        let mut bytes = BytesMut::new();
+        Packet::Publish(first.clone())
+            .write(&mut bytes, None)
+            .unwrap();
+        Packet::Publish(second.clone())
+            .write(&mut bytes, None)
+            .unwrap();
+        broker.write_all(&bytes).await.unwrap();
+
+        assert_eq!(
+            eventloop
+                .poll_with_publish_control(true, pending())
+                .await
+                .unwrap(),
+            PublishPoll::Event(Event::Incoming(Packet::Publish(first.clone())))
+        );
+        assert_eq!(
+            eventloop
+                .poll_with_publish_control(false, pending())
+                .await
+                .unwrap(),
+            PublishPoll::PublishWaiting
+        );
+
+        client.ack(&first).await.unwrap();
+        assert_eq!(
+            eventloop
+                .poll_with_publish_control(false, pending())
+                .await
+                .unwrap(),
+            PublishPoll::Event(Event::Outgoing(Outgoing::PubAck(42)))
+        );
+        let mut ack = BytesMut::from(read_packet_bytes(&mut broker).await.as_slice());
+        assert!(matches!(
+            Packet::read(&mut ack, None).unwrap(),
+            Packet::PubAck(ack) if ack.pkid == 42
+        ));
+        assert_eq!(
+            eventloop
+                .poll_with_publish_control(true, pending())
+                .await
+                .unwrap(),
+            PublishPoll::Event(Event::Incoming(Packet::Publish(second)))
+        );
     }
 
     async fn run_mqtt_connect_with_connack(

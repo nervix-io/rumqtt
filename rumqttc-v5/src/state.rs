@@ -1421,7 +1421,7 @@ impl MqttState {
                 };
                 (Some(packet), None)
             }
-            Request::PingReq => (self.outgoing_ping()?, None),
+            Request::PingReq => (self.outgoing_ping(false)?, None),
             Request::Disconnect(_) | Request::DisconnectWithTimeout(_, _) => {
                 unreachable!("graceful disconnect requests are handled by the event loop")
             }
@@ -2265,7 +2265,7 @@ impl MqttState {
     /// check when the last control packet/pingreq packet is received and return
     /// the status which tells if keep alive time has exceeded
     /// NOTE: status will be checked for zero keepalive times also
-    fn outgoing_ping(&mut self) -> Result<Option<Packet>, StateError> {
+    fn outgoing_ping(&mut self, publish_blocks_read: bool) -> Result<Option<Packet>, StateError> {
         let elapsed_in = self.last_incoming.elapsed();
         let elapsed_out = self.last_outgoing.elapsed();
 
@@ -2273,8 +2273,7 @@ impl MqttState {
             return Err(StateError::CollisionTimeout);
         }
 
-        // raise error if last ping didn't receive ack
-        if self.ping.await_pingresp() {
+        if self.ping.await_pingresp() && !publish_blocks_read {
             return Err(StateError::AwaitPingResp);
         }
 
@@ -2288,6 +2287,17 @@ impl MqttState {
         self.events.push_back(event);
 
         Ok(Some(Packet::PingReq))
+    }
+
+    /// A reply can sit behind a publish the application has deliberately paused.
+    /// Keep sending on schedule while we cannot observe that reply.
+    pub(crate) fn keepalive_ping(
+        &mut self,
+        publish_blocks_read: bool,
+    ) -> Result<Option<Packet>, StateError> {
+        let outgoing = self.outgoing_ping(publish_blocks_read)?;
+        self.last_outgoing = Instant::now();
+        Ok(outgoing)
     }
 
     fn outgoing_subscribe(
@@ -8068,7 +8078,7 @@ mod test {
     #[test]
     fn outgoing_ping_handle_should_throw_errors_for_no_pingresp() {
         let mut mqtt = build_mqttstate();
-        mqtt.outgoing_ping().unwrap();
+        mqtt.outgoing_ping(false).unwrap();
 
         // network activity other than pingresp
         let publish = build_outgoing_publish(QoS::AtLeastOnce);
@@ -8078,7 +8088,7 @@ mod test {
             .unwrap();
 
         // should throw error because we didn't get pingresp for previous ping
-        match mqtt.outgoing_ping() {
+        match mqtt.outgoing_ping(false) {
             Ok(_) => panic!("Should throw pingresp await error"),
             Err(StateError::AwaitPingResp) => (),
             Err(e) => panic!("Should throw pingresp await error. Error = {e:?}"),
@@ -8090,11 +8100,11 @@ mod test {
         let mut mqtt = build_mqttstate();
 
         // should ping
-        mqtt.outgoing_ping().unwrap();
+        mqtt.outgoing_ping(false).unwrap();
         mqtt.handle_incoming_packet(Incoming::PingResp).unwrap();
 
         // should ping
-        mqtt.outgoing_ping().unwrap();
+        mqtt.outgoing_ping(false).unwrap();
     }
 
     // Defensive handling for MQTT-3.1.4-3 server takeover: if the broker sends

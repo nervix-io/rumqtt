@@ -145,6 +145,14 @@ Incoming traffic that produces no client response does not reset the client's
 transmission deadline. Accepting a request into a channel also does not count as
 sending a Control Packet.
 
+An MQTT 5 application that stops requesting publishes can keep driving the
+connection with `EventLoop::poll_with_publish_control`. The event loop stops
+reading at the next publish and keeps processing outgoing requests and sending
+pings. TCP orders broker packets, so a response behind a paused publish stays
+unread until the application resumes. While that publish prevents a reply from
+being observed, the event loop sends scheduled pings without expiring the
+connection for the unread reply. Transport and broker limits still apply.
+
 > **MQTT warning:** incoming publications alone do not satisfy the client's
 > keepalive obligation. Resetting the deadline on every read can violate MQTT
 > even while the connection appears busy.

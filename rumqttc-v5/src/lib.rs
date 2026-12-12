@@ -60,7 +60,7 @@ pub use client::{
     TryRecvError, ValidatedTopic, ValidatedTopicFilter,
 };
 pub use eventloop::{
-    ConnectionError, Event, EventLoop, EventLoopDiagnostics, QueueDiagnostics,
+    ConnectionError, Event, EventLoop, EventLoopDiagnostics, PublishPoll, QueueDiagnostics,
     RuntimeConfigDiagnostics, SessionDiagnostics,
 };
 pub use mqttbytes::v5::*;

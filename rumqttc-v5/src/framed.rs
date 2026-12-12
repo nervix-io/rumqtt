@@ -1,11 +1,12 @@
+use bytes::BytesMut;
 use futures_util::{FutureExt, SinkExt, StreamExt, future::poll_fn};
 pub use rumqttc_core::AsyncReadWrite;
-use tokio_util::codec::Framed;
+use tokio_util::codec::{Decoder, Encoder, Framed};
 
 use crate::notice::DeferredNotice;
 
 use super::mqttbytes::v5::{Disconnect, DisconnectReasonCode, Packet};
-use super::{Codec, Incoming, MqttState, StateError, mqttbytes};
+use super::{Codec, Incoming, MqttState, PacketType, StateError, mqttbytes};
 use std::task::Poll;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +72,51 @@ const fn inbound_disconnect_reason(error: &mqttbytes::Error) -> Option<Disconnec
 /// appropriate to achieve performance
 pub struct Network {
     /// Frame MQTT packets from network connection
-    framed: Framed<Box<dyn AsyncReadWrite>, Codec>,
+    framed: Framed<Box<dyn AsyncReadWrite>, ReceiveCodec>,
+    publish_waiting: bool,
+}
+
+struct ReceiveCodec {
+    packet: Codec,
+    allow_publish: bool,
+}
+
+#[expect(clippy::large_enum_variant)]
+enum Frame {
+    Packet(Packet),
+    PublishWaiting,
+}
+
+impl Decoder for ReceiveCodec {
+    type Item = Frame;
+    type Error = mqttbytes::Error;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        if !self.allow_publish
+            && src
+                .first()
+                .is_some_and(|first| *first >> 4 == PacketType::Publish as u8)
+        {
+            // Return a marker so Framed stops reading. Leave the header and any buffered
+            // bytes in place. The ordinary codec validates them when delivery is requested.
+            return Ok(Some(Frame::PublishWaiting));
+        }
+        Ok(self.packet.decode(src)?.map(Frame::Packet))
+    }
+}
+
+impl Encoder<Packet> for ReceiveCodec {
+    type Error = mqttbytes::Error;
+
+    fn encode(&mut self, item: Packet, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        self.packet.encode(item, dst)
+    }
+}
+
+#[expect(clippy::large_enum_variant)]
+pub enum NetworkRead {
+    Packet(Option<Result<Packet, mqttbytes::Error>>),
+    PublishWaiting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,17 +153,53 @@ impl ReadBatchError {
 impl Network {
     pub fn new(socket: impl AsyncReadWrite + 'static, max_incoming_size: Option<u32>) -> Self {
         let socket: Box<dyn AsyncReadWrite> = Box::new(socket);
-        let codec = Codec {
-            max_incoming_size,
-            max_outgoing_size: None,
+        let codec = ReceiveCodec {
+            packet: Codec {
+                max_incoming_size,
+                max_outgoing_size: None,
+            },
+            allow_publish: true,
         };
         let framed = Framed::new(socket, codec);
 
-        Self { framed }
+        Self {
+            framed,
+            publish_waiting: false,
+        }
     }
 
     pub fn set_max_outgoing_size(&mut self, max_outgoing_size: Option<u32>) {
-        self.framed.codec_mut().max_outgoing_size = max_outgoing_size;
+        self.framed.codec_mut().packet.max_outgoing_size = max_outgoing_size;
+    }
+
+    pub(crate) const fn publish_waiting(&self) -> bool {
+        self.publish_waiting
+    }
+
+    /// Decode alone, so the caller can interrupt the wait before changing MQTT state
+    /// or writing a reply. The decoder retains partial bytes in either mode.
+    pub(crate) async fn read_frame(&mut self, allow_publish: bool) -> NetworkRead {
+        self.framed.codec_mut().allow_publish = allow_publish;
+        let frame = self.framed.next().await;
+        match frame {
+            Some(Ok(Frame::PublishWaiting)) => {
+                self.publish_waiting = true;
+                NetworkRead::PublishWaiting
+            }
+            Some(Ok(Frame::Packet(packet))) => {
+                self.publish_waiting = false;
+                NetworkRead::Packet(Some(Ok(packet)))
+            }
+            Some(Err(error)) => NetworkRead::Packet(Some(Err(error))),
+            None => NetworkRead::Packet(None),
+        }
+    }
+
+    async fn read_packet(&mut self) -> Option<Result<Packet, mqttbytes::Error>> {
+        match self.read_frame(true).await {
+            NetworkRead::Packet(packet) => packet,
+            NetworkRead::PublishWaiting => unreachable!("publishes are enabled"),
+        }
     }
 
     async fn try_send_inbound_disconnect(&mut self, disconnect: InboundDisconnect) {
@@ -158,7 +239,7 @@ impl Network {
 
     /// Reads and returns a single packet from network
     pub async fn read(&mut self) -> Result<Incoming, StateError> {
-        match self.framed.next().await {
+        match self.read_packet().await {
             Some(Ok(packet)) => Ok(packet),
             Some(Err(mqttbytes::Error::InsufficientBytes(_))) => unreachable!(),
             Some(Err(e)) => Err(self.handle_incoming_decode_error(e).await),
@@ -173,8 +254,17 @@ impl Network {
         state: &mut MqttState,
         read_batch_limit: usize,
     ) -> Result<ReadBatch, ReadBatchError> {
-        // wait for the first read
-        let mut res = self.framed.next().await;
+        let first = self.read_packet().await;
+        self.handle_read_batch(state, first, read_batch_limit).await
+    }
+
+    pub(crate) async fn handle_read_batch(
+        &mut self,
+        state: &mut MqttState,
+        first: Option<Result<Packet, mqttbytes::Error>>,
+        read_batch_limit: usize,
+    ) -> Result<ReadBatch, ReadBatchError> {
+        let mut res = first;
         let read_batch_limit = read_batch_limit.max(1);
         let mut count = 0;
         let mut outcome = ReadBatchOutcome::NoResponseWritten;
@@ -266,7 +356,7 @@ impl Network {
                 }
             }
             // do not wait for subsequent reads
-            match self.framed.next().now_or_never() {
+            match self.read_packet().now_or_never() {
                 Some(r) => res = r,
                 _ => break,
             }
