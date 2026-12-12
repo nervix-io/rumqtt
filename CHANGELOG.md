@@ -1,6 +1,8 @@
 ## [Unreleased]
 
 ### Added
+- `rumqttc` v5: Add `EventLoop::poll_with_publish_control` so a subscriber can
+  pause incoming publishes while continuing to drive acknowledgements and keepalive.
 - `rumqttc` v5: Add `BrokerSessionResumePolicy::AllowBrokerOnlySubscriber`, which accepts
   broker-only session resume like `AllowBrokerOnly` and still sends `SUBSCRIBE` and `UNSUBSCRIBE`
   on such a connection, for a client ID whose sessions never hold an unreleased `QoS` 2 publish.
